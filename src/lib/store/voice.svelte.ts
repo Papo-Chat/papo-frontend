@@ -116,8 +116,8 @@ export const state = $state({
 });
 
 const peerSession = new VoicePeerSession();
-const videoRoutes = new Map<string, WsVoiceVideoRoute>();
-const displayedVideoEpochs = new Map<string, number>();
+const videoRoutes = new SvelteMap<string, WsVoiceVideoRoute>();
+const displayedVideoEpochs = new SvelteMap<string, number>();
 
 function matchesPeerEvent(ev: { channel_id: string; peer_id?: string }): boolean {
 	return currentChannelId === ev.channel_id && peerSession.matches(ev.peer_id);
@@ -1548,7 +1548,7 @@ function releaseRemoteSubscription(key: string, notifyServer = true): void {
 // the browser does not expose a portable pre-decoder RTP CSRC filter.
 function refreshAuthoritativeVideo(): void {
 	if (!peerSession.peerId) return;
-	const next = new Map<string, { slot: RemoteVideoSlot; route: WsVoiceVideoRoute }>();
+	const next = new SvelteMap<string, { slot: RemoteVideoSlot; route: WsVoiceVideoRoute }>();
 	for (const slot of remoteVideoSlots) {
 		const route = videoRoutes.get(slot.track.id);
 		if (!route) continue;
