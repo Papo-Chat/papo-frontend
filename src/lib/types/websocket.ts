@@ -18,6 +18,8 @@ export interface PresenceMember {
 }
 
 export interface VoiceError {
+	channel_id?: string;
+	peer_id?: string;
 	// Reused by the generic `error` event and dedicated voice errors.
 	type: 'error';
 	message: string;
@@ -144,6 +146,8 @@ export interface WsHeartbeatAck {
 
 // error
 export interface WsError {
+	channel_id?: string;
+	peer_id?: string;
 	type: 'error';
 	message: string;
 	code: string | null;
@@ -211,6 +215,8 @@ export interface WsAttachmentModerationUpdate {
 
 // voice_joined — unicast to the joining connection.
 export interface WsVoiceJoined {
+	peer_id?: string;
+	video_codec?: 'vp8' | 'vp9' | 'h264';
 	type: 'voice_joined';
 	channel_id: string;
 	members: VoiceState[];
@@ -219,6 +225,7 @@ export interface WsVoiceJoined {
 
 // voice_answer — unicast.
 export interface WsVoiceAnswer {
+	peer_id?: string;
 	type: 'voice_answer';
 	channel_id: string;
 	sdp: string;
@@ -226,6 +233,7 @@ export interface WsVoiceAnswer {
 
 // voice_offer — server-initiated renegotiation.
 export interface WsVoiceOffer {
+	peer_id?: string;
 	type: 'voice_offer';
 	channel_id: string;
 	sdp: string;
@@ -233,6 +241,7 @@ export interface WsVoiceOffer {
 
 // voice_ice_candidate — unicast.
 export interface WsVoiceIceCandidate {
+	peer_id?: string;
 	type: 'voice_ice_candidate';
 	channel_id: string;
 	candidate: string;
@@ -255,6 +264,7 @@ export interface WsVoiceStateUpdate {
 
 // voice_leave
 export interface WsVoiceLeave {
+	peer_id?: string;
 	type: 'voice_leave';
 	channel_id: string;
 	user_id: string;
@@ -279,9 +289,26 @@ export interface WsVoiceAudioRoute {
 
 // Snapshot unicast, específico do subscriber, de track SFU -> publisher.
 export interface WsVoiceAudioRoutes {
+	peer_id?: string;
+	revision?: number;
 	type: 'voice_audio_routes';
 	channel_id: string;
 	routes: WsVoiceAudioRoute[];
+}
+
+export interface WsVoiceVideoRoute {
+	track_id: string;
+	user_id: string;
+	kind: 'video' | 'screen';
+	rtp_route_id: number;
+}
+
+export interface WsVoiceVideoRoutes {
+	type: 'voice_video_routes';
+	channel_id: string;
+	peer_id: string;
+	revision: number;
+	routes: WsVoiceVideoRoute[];
 }
 
 export type WsOutbound =
@@ -313,7 +340,8 @@ export type WsOutbound =
 	| WsVoiceStateUpdate
 	| WsVoiceLeave
 	| WsActiveSpeakerUpdate
-	| WsVoiceAudioRoutes;
+	| WsVoiceAudioRoutes
+	| WsVoiceVideoRoutes;
 
 // ── inbound (client → server, 13 types, F24) ──────────
 

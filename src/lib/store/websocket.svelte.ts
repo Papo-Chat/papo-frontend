@@ -343,6 +343,9 @@ export function dispatchEvent(event: WsOutbound): void {
 		case 'voice_audio_routes':
 			voiceStore.onVoiceAudioRoutes(event);
 			break;
+		case 'voice_video_routes':
+			voiceStore.onVoiceVideoRoutes(event);
+			break;
 		case 'voice_leave':
 			voiceStore.onVoiceLeave(event);
 			break;

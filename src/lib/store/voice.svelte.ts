@@ -22,6 +22,7 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { api } from '../api';
 import { send as wsSend } from '../ws';
+import { VoicePeerSession } from '../utils/voice-peer-session';
 import {
 	audioSlotTrackId,
 	desiredScreenAudioPublishers,
@@ -41,6 +42,8 @@ import type {
 	WsVoiceJoined,
 	WsVoiceLeave,
 	WsVoiceAudioRoutes,
+	WsVoiceVideoRoutes,
+	WsVoiceVideoRoute,
 	VoiceAudioRouteKind,
 	WsVoiceOffer,
 	WsVoiceStateUpdate,
@@ -75,6 +78,8 @@ type PendingAnswer = {
 export const state = $state({
 	iceServers: [] as ICEServer[],
 	peer: null as RTCPeerConnection | null,
+	peerId: null as string | null,
+	videoCodec: null as WsVoiceJoined['video_codec'] | null,
 	// Current members in the room (from voice_joined).
 	members: [] as VoiceState[],
 	// Per-channel rosters for the sidebar voice tree. Keyed by channel_id and
@@ -109,6 +114,23 @@ export const state = $state({
 	screenBusy: false,
 	lastError: null as string | null
 });
+
+const peerSession = new VoicePeerSession();
+const videoRoutes = new SvelteMap<string, WsVoiceVideoRoute>();
+const displayedVideoEpochs = new SvelteMap<string, number>();
+
+function matchesPeerEvent(ev: { channel_id: string; peer_id?: string }): boolean {
+	return currentChannelId === ev.channel_id && peerSession.matches(ev.peer_id);
+}
+
+function resetPeerSession(socketClosed = false): void {
+	if (socketClosed) peerSession.resetSocket();
+	else peerSession.reset();
+	state.peerId = null;
+	state.videoCodec = null;
+	videoRoutes.clear();
+	displayedVideoEpochs.clear();
+}
 
 let peer: RTCPeerConnection | null = null;
 let currentChannelId: string | null = null;
@@ -527,7 +549,11 @@ async function sendOfferOnce(): Promise<void> {
 			flushLocalCandidates(conn);
 		});
 	} catch (error) {
-		clearPendingAnswer(error instanceof Error ? error : new Error(String(error)));
+		if (pendingAnswer?.conn === conn) {
+			clearPendingAnswer(error instanceof Error ? error : new Error(String(error)));
+		}
+		// The pending answer may already have been rejected by session teardown.
+		await answer.catch(() => {});
 		throw error;
 	}
 
@@ -535,7 +561,13 @@ async function sendOfferOnce(): Promise<void> {
 }
 
 function sendOffer(): Promise<void> {
-	const run = offerChain.then(sendOfferOnce, sendOfferOnce);
+	const conn = peer;
+	const generation = voiceGeneration;
+	const runOffer = () => {
+		if (peer !== conn || voiceGeneration !== generation) return Promise.resolve();
+		return sendOfferOnce();
+	};
+	const run = offerChain.then(runOffer, runOffer);
 
 	offerChain = run.then(
 		() => undefined,
@@ -563,6 +595,7 @@ export function leave(channelId: string | null): void {
 	}
 
 	serverJoinSent = false;
+	resetPeerSession();
 
 	cleanupAudioMixer();
 	peer?.close();
@@ -657,6 +690,7 @@ function dropLocalVoiceSession(error: string): void {
 	voiceGeneration += 1;
 	cancelJoinWait();
 	serverJoinSent = false;
+	resetPeerSession();
 
 	cleanupAudioMixer();
 	peer?.close();
@@ -719,6 +753,7 @@ export function onSocketClose(): void {
 	cancelJoinWait();
 
 	serverJoinSent = false;
+	resetPeerSession(true);
 
 	cleanupAudioMixer();
 	peer?.close();
@@ -754,14 +789,13 @@ export function onSocketClose(): void {
 // ── signalling handlers (called by the websocket store) ───
 
 export function onVoiceJoined(ev: WsVoiceJoined): void {
-	// Roster: full snapshot for this channel (voice_joined is unicast to the
-	// joining client). Applied regardless of the current room so the sidebar
-	// voice tree can render any channel the user has `connect_voice` on.
-	state.channelMembers.set(ev.channel_id, ev.members);
+	// A unicast join acknowledgement belongs only to an outstanding local join.
+	if (currentChannelId !== ev.channel_id || !joinResolve || !serverJoinSent) return;
+	if (!peerSession.acceptJoin(ev.peer_id)) return;
 
-	if (currentChannelId !== ev.channel_id) {
-		return;
-	}
+	state.peerId = peerSession.peerId;
+	state.videoCodec = ev.video_codec ?? null;
+	state.channelMembers.set(ev.channel_id, ev.members);
 
 	state.members = ev.members;
 	state.activeSpeakers = ev.active_speakers;
@@ -777,7 +811,7 @@ export function onVoiceJoined(ev: WsVoiceJoined): void {
 
 // Answer to our voice_offer (unicast).
 export function onVoiceAnswer(ev: WsVoiceAnswer): void {
-	if (currentChannelId !== ev.channel_id || !peer) {
+	if (!matchesPeerEvent(ev) || !peer) {
 		return;
 	}
 
@@ -799,6 +833,7 @@ export function onVoiceAnswer(ev: WsVoiceAnswer): void {
 		}
 
 		await flushQueuedCandidates(conn);
+		if (peer !== conn || currentChannelId !== cid) return;
 
 		// O backend já executou allocateSlots() antes de emitir este answer.
 		// Só a partir daqui track_subscribe pode ser enviado com segurança.
@@ -806,13 +841,15 @@ export function onVoiceAnswer(ev: WsVoiceAnswer): void {
 		clearPendingAnswer();
 		reconcileRemoteVideoSubscriptions();
 	}).catch((error) => {
-		clearPendingAnswer(error instanceof Error ? error : new Error(String(error)));
+		if (peer === conn && pendingAnswer?.conn === conn) {
+			clearPendingAnswer(error instanceof Error ? error : new Error(String(error)));
+		}
 	});
 }
 
 // Server-initiated renegotiation (P0.1: was previously unhandled).
 export function onVoiceOffer(ev: WsVoiceOffer): void {
-	if (currentChannelId !== ev.channel_id || !peer) return;
+	if (!matchesPeerEvent(ev) || !peer) return;
 
 	const conn = peer;
 	const cid = ev.channel_id;
@@ -823,6 +860,7 @@ export function onVoiceOffer(ev: WsVoiceOffer): void {
 		if (conn.signalingState !== 'stable') {
 			try {
 				await conn.setLocalDescription({ type: 'rollback' });
+				if (peer !== conn || currentChannelId !== cid) return;
 				clearPendingAnswer(new Error('renegociação iniciada pelo servidor'));
 			} catch {
 				return;
@@ -835,6 +873,7 @@ export function onVoiceOffer(ev: WsVoiceOffer): void {
 		});
 
 		await flushQueuedCandidates(conn);
+		if (peer !== conn || currentChannelId !== cid) return;
 
 		const answer = await conn.createAnswer();
 
@@ -858,7 +897,7 @@ export function onVoiceOffer(ev: WsVoiceOffer): void {
 }
 
 export function onVoiceIceCandidate(ev: WsVoiceIceCandidate): void {
-	if (currentChannelId !== ev.channel_id || !peer) {
+	if (!matchesPeerEvent(ev) || !peer) {
 		return;
 	}
 
@@ -953,19 +992,30 @@ export function onActiveSpeakerUpdate(ev: WsActiveSpeakerUpdate): void {
 }
 
 export function onVoiceAudioRoutes(ev: WsVoiceAudioRoutes): void {
-	if (currentChannelId !== ev.channel_id) {
+	if (!matchesPeerEvent(ev) || !peerSession.acceptRoutes('audio', ev.peer_id, ev.revision)) {
 		return;
 	}
 
 	state.remoteAudioRoutes.clear();
 	state.remoteAudioRouteKinds.clear();
-	for (const route of ev.routes) {
+	for (const route of ev.routes ?? []) {
 		state.remoteAudioRoutes.set(route.track_id, route.user_id);
 		state.remoteAudioRouteKinds.set(route.track_id, route.kind ?? 'audio');
 	}
 
 	refreshRemoteAudioBindings();
 	applyAllRemoteAudioPreferences();
+}
+
+export function onVoiceVideoRoutes(ev: WsVoiceVideoRoutes): void {
+	if (!matchesPeerEvent(ev) || !peerSession.acceptRoutes('video', ev.peer_id, ev.revision)) {
+		return;
+	}
+	videoRoutes.clear();
+	for (const route of ev.routes ?? []) {
+		videoRoutes.set(route.track_id, route);
+	}
+	refreshAuthoritativeVideo();
 }
 
 export function isLocalVoiceLeave(
@@ -977,6 +1027,11 @@ export function isLocalVoiceLeave(
 }
 
 export function onVoiceLeave(ev: WsVoiceLeave): void {
+	// Never let a late leave for our previous peer remove the active roster
+	// entry or tear down a new connection in the same channel.
+	if (isLocalVoiceLeave(ev, currentChannelId, currentUserId) && !peerSession.matches(ev.peer_id)) {
+		return;
+	}
 	// Roster: broadcast to the channel audience (connect_voice holders) —
 	// never gated on the current room.
 	removeUserFromRoster(ev.channel_id, ev.user_id);
@@ -1393,6 +1448,8 @@ export function screenShare(on?: boolean): Promise<void> {
 
 export function onVoiceError(ev: WsError): void {
 	if (!ev.code?.startsWith('voice-')) return;
+	if (ev.channel_id && ev.channel_id !== currentChannelId) return;
+	if (ev.peer_id !== undefined && !peerSession.matches(ev.peer_id)) return;
 
 	// voice-not-found can be a transient track_subscribe race: the publisher
 	// announces camera/screen intent before the negotiated track reaches the
@@ -1483,6 +1540,48 @@ function releaseRemoteSubscription(key: string, notifyServer = true): void {
 	remoteSubscriptions.delete(key);
 	if (slot) slot.assignmentKey = null;
 	state.remoteMedia.delete(key);
+	displayedVideoEpochs.delete(key);
+}
+
+// The SFU owns slot assignment. Never infer it from subscribe/ontrack order
+// when the peer-aware protocol is active. This is signaling-level routing;
+// the browser does not expose a portable pre-decoder RTP CSRC filter.
+function refreshAuthoritativeVideo(): void {
+	if (!peerSession.peerId) return;
+	const next = new SvelteMap<string, { slot: RemoteVideoSlot; route: WsVoiceVideoRoute }>();
+	for (const slot of remoteVideoSlots) {
+		const route = videoRoutes.get(slot.track.id);
+		if (!route) continue;
+		const key = mediaKey(route.user_id, route.kind);
+		if (remoteSubscriptions.has(key)) next.set(key, { slot, route });
+	}
+
+	for (const slot of remoteVideoSlots) slot.assignmentKey = null;
+	for (const key of remoteSubscriptions.keys()) {
+		const binding = next.get(key);
+		remoteSubscriptions.set(key, binding?.slot ?? null);
+		if (!binding) {
+			state.remoteMedia.delete(key);
+			displayedVideoEpochs.delete(key);
+			continue;
+		}
+
+		const { slot, route } = binding;
+		slot.assignmentKey = key;
+		const previous = state.remoteMedia.get(key);
+		if (
+			previous?.stream !== slot.stream ||
+			displayedVideoEpochs.get(key) !== route.rtp_route_id
+		) {
+			state.remoteMedia.set(key, {
+				key,
+				userId: route.user_id,
+				kind: route.kind,
+				stream: slot.stream
+			});
+		}
+		displayedVideoEpochs.set(key, route.rtp_route_id);
+	}
 }
 
 function reconcileRemoteVideoSubscriptions(): void {
@@ -1500,7 +1599,9 @@ function reconcileRemoteVideoSubscriptions(): void {
 	for (const item of desired) {
 		if (remoteSubscriptions.has(item.key)) continue;
 
-		const slot = remoteVideoSlots.find((candidate) => candidate.assignmentKey === null) ?? null;
+		const slot = peerSession.peerId
+			? null
+			: (remoteVideoSlots.find((candidate) => candidate.assignmentKey === null) ?? null);
 
 		if (slot) {
 			slot.assignmentKey = item.key;
@@ -1518,6 +1619,7 @@ function reconcileRemoteVideoSubscriptions(): void {
 		sendSubscription(item.key, item.userId, item.kind);
 	}
 
+	refreshAuthoritativeVideo();
 	reconcileScreenAudioSubscriptions();
 }
 
@@ -1756,7 +1858,7 @@ function onRemoteTrack(_peerConn: RTCPeerConnection, event: RTCTrackEvent): void
 			const pendingKey = [...remoteSubscriptions.entries()].find(
 				([, assigned]) => assigned === null
 			)?.[0];
-			if (pendingKey) {
+			if (!peerSession.peerId && pendingKey) {
 				slot.assignmentKey = pendingKey;
 				remoteSubscriptions.set(pendingKey, slot);
 
@@ -1773,7 +1875,7 @@ function onRemoteTrack(_peerConn: RTCPeerConnection, event: RTCTrackEvent): void
 		} else {
 			slot.track = track;
 			slot.stream = new MediaStream([track]);
-			if (slot.assignmentKey) {
+			if (!peerSession.peerId && slot.assignmentKey) {
 				const media = state.remoteMedia.get(slot.assignmentKey);
 				if (media) {
 					state.remoteMedia.set(slot.assignmentKey, { ...media, stream: slot.stream });
@@ -1788,11 +1890,12 @@ function onRemoteTrack(_peerConn: RTCPeerConnection, event: RTCTrackEvent): void
 					(candidate) => candidate.transceiver === event.transceiver
 				);
 				if (!current || current.track !== track) return;
-				if (current.assignmentKey) {
+				if (current.assignmentKey && !peerSession.peerId) {
 					releaseRemoteSubscription(current.assignmentKey, false);
 				}
 				const index = remoteVideoSlots.indexOf(current);
 				if (index >= 0) remoteVideoSlots.splice(index, 1);
+				refreshAuthoritativeVideo();
 			},
 			{ once: true }
 		);
